@@ -340,6 +340,12 @@ namespace ti::overlay::platform
 		return nullptr;
 	}
 
+	bool GameDevice(ID3D11Device**, ID3D11DeviceContext**)
+	{
+		// Fallout 4 keeps using the swap chain's device.
+		return false;
+	}
+
 	std::filesystem::path FontFolder()
 	{
 		wchar_t    buffer[MAX_PATH]{};

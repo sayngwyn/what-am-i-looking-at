@@ -200,6 +200,17 @@ namespace ti::overlay
 			return reinterpret_cast<ID3D11RenderTargetView*>(renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER].RTV);
 		}
 
+		bool GameDevice(ID3D11Device** a_device, ID3D11DeviceContext** a_context)
+		{
+			auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+			if (!renderer)
+				return false;
+			const auto& data = renderer->GetRuntimeData();
+			*a_device = reinterpret_cast<ID3D11Device*>(data.forwarder);
+			*a_context = reinterpret_cast<ID3D11DeviceContext*>(data.context);
+			return *a_device && *a_context;
+		}
+
 		std::filesystem::path FontFolder()
 		{
 			wchar_t    buffer[MAX_PATH]{};

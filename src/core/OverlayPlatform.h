@@ -13,6 +13,8 @@
 
 struct IDXGISwapChain;
 struct ID3D11RenderTargetView;
+struct ID3D11Device;
+struct ID3D11DeviceContext;
 
 namespace ti::overlay::platform
 {
@@ -35,6 +37,13 @@ namespace ti::overlay::platform
 	 * card drawn into the back buffer is covered up. Not add-ref'd: valid only for the current frame, on the render thread.
 	 */
 	ID3D11RenderTargetView* UiRenderTarget();
+
+	/**
+	 * The device and immediate context the game itself draws with (not add-ref'd), or false to use the swap chain's. Where a graphics wrapper
+	 * such as ENB sits between the game and Direct3D, the swap chain's device can hand back a different context than the game's, and plugins that
+	 * catch the game's UI drawing (Theo's Render Pipeline) only catch it on the game's own context.
+	 */
+	bool GameDevice(ID3D11Device** a_device, ID3D11DeviceContext** a_context);
 
 	/** The folder holding the card's fonts (absolute, from the game folder). */
 	std::filesystem::path FontFolder();

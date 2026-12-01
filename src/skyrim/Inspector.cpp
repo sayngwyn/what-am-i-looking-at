@@ -16,6 +16,8 @@ namespace ti
 	namespace
 	{
 		constexpr std::size_t kMaxVertexBytes = 64u * 1024u * 1024u;
+		constexpr std::uint32_t kMaxSkinPartitions = 4096u;  // sanity limits for counts read from a skin instance
+		constexpr std::uint32_t kMaxSkinBones = 4096u;
 
 		// ---- names ------------------------------------------------------------------------------------------------
 
@@ -160,6 +162,155 @@ namespace ti
 			int         triangle = -1;
 		};
 
+		/** The nearest triangle the ray crosses, given world positions and a triangle list (indices into the positions). */
+		void NearestTriangle(const Ray& a_ray, const std::vector<Vec3>& a_positions, const std::uint16_t* a_indices, std::uint32_t a_triangles, MeshTest& a_result)
+		{
+			const auto vertexCount = static_cast<std::uint32_t>(a_positions.size());
+			float      bestT = a_result.hit ? a_result.t : std::numeric_limits<float>::max();
+			for (std::uint32_t t = 0; t < a_triangles; ++t) {
+				const std::uint16_t i0 = a_indices[t * 3], i1 = a_indices[t * 3 + 1], i2 = a_indices[t * 3 + 2];
+				if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount)
+					continue;
+				float dist = 0, u = 0, v = 0;
+				if (RayTriangle(a_ray, a_positions[i0], a_positions[i1], a_positions[i2], dist, u, v) && dist < bestT) {
+					bestT = dist;
+					a_result.hit = true;
+					a_result.t = dist;
+					a_result.triangle = static_cast<int>(t);
+				}
+			}
+		}
+
+		/**
+		 * A skinned shape (swaying trees, bodies, worn armor): its stored positions are the bind pose, so each vertex is posed the way the
+		 * renderer does it, by its bones' world transforms times their skin-to-bone transforms, weighted. The vertex buffer and the triangle
+		 * lists live in the skin partition; each partition's bone indices point into that partition's own bone list.
+		 */
+		MeshTest TestSkinnedTriangles(RE::BSGeometry* a_geometry, const Ray& a_ray)
+		{
+			using V = RE::BSGraphics::Vertex;
+			MeshTest result;
+			auto*    skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
+			auto*    skinData = skin ? skin->skinData.get() : nullptr;
+			auto*    partition = skin ? skin->skinPartition.get() : nullptr;
+			if (!skin || !skinData || !partition || !skin->bones || !partition->partitions.data() || partition->numPartitions == 0 ||
+				partition->numPartitions > kMaxSkinPartitions) {
+				result.reason = "skinned, no skin data";
+				return result;
+			}
+			// Every engine-owned array is copied through SafeCopy: a bone or partition freed while the console is open (an actor unloading,
+			// armor changing) must fail the test, not crash the game.
+			using Partition = RE::NiSkinPartition::Partition;
+			std::vector<Partition> parts(partition->numPartitions);
+			if (!SafeCopy(parts.data(), partition->partitions.data(), parts.size() * sizeof(Partition))) {
+				result.reason = "skinned, partitions not readable";
+				return result;
+			}
+			const auto& first = parts[0];
+			auto*       buffer = first.buffData;
+			auto        desc = first.vertexDesc;
+			const std::uint32_t vertexCount = partition->vertexCount;
+			const std::uint32_t stride = desc.GetSize();
+			std::uint8_t* rawVertexData = nullptr;
+			if (buffer && !SafeCopy(&rawVertexData, &buffer->rawVertexData, sizeof(rawVertexData)))
+				rawVertexData = nullptr;
+			if (!rawVertexData || !desc.HasFlag(V::VF_VERTEX) || !desc.HasFlag(V::VF_SKINNED) || vertexCount == 0 || stride < 12u ||
+				static_cast<std::size_t>(stride) * vertexCount > kMaxVertexBytes) {
+				result.reason = "skinned, no readable CPU copy";
+				return result;
+			}
+			std::vector<std::uint8_t> vertexBytes(static_cast<std::size_t>(stride) * vertexCount);
+			if (!SafeCopy(vertexBytes.data(), rawVertexData, vertexBytes.size())) {
+				result.reason = "skinned, CPU copy not readable";
+				return result;
+			}
+			const std::uint32_t skinOffset = desc.GetAttributeOffset(V::VA_SKINNING);
+			const std::uint32_t boneCount = skinData->GetBoneCount();
+			if (skinOffset + 12u > stride || boneCount == 0 || boneCount > kMaxSkinBones) {
+				result.reason = "skinned, no weights";
+				return result;
+			}
+			std::vector<RE::NiAVObject*> bones(boneCount, nullptr);
+			if (!SafeCopy(bones.data(), skin->bones, bones.size() * sizeof(RE::NiAVObject*))) {
+				result.reason = "skinned, bones not readable";
+				return result;
+			}
+			// Each bone's skin-space-to-world transform, once.
+			std::vector<RE::NiTransform> boneToWorld(boneCount);
+			std::vector<bool>            boneKnown(boneCount, false);
+			for (std::uint32_t b = 0; b < boneCount; ++b) {
+				if (!bones[b])
+					continue;
+				RE::NiTransform skinToBone;
+				RE::NiTransform boneWorld;
+				if (!SafeCopy(&skinToBone, skinData->GetBoneDataAddress(b), sizeof(skinToBone)) ||
+					!SafeCopy(&boneWorld, &bones[b]->world, sizeof(boneWorld)))
+					continue;
+				boneToWorld[b] = boneWorld * skinToBone;
+				boneKnown[b] = true;
+			}
+
+			std::vector<Vec3> positions(vertexCount, Vec3{ 0, 0, 0 });
+			std::vector<bool> posed(vertexCount, false);
+			for (std::uint32_t p = 0; p < parts.size(); ++p) {
+				const auto& part = parts[p];
+				if (!part.bones || part.numBones == 0)
+					continue;
+				std::vector<std::uint16_t> partBones(part.numBones);
+				if (!SafeCopy(partBones.data(), part.bones, partBones.size() * sizeof(std::uint16_t)))
+					continue;
+				// Pose the vertices this partition's triangles use, with this partition's bone list.
+				std::vector<std::uint16_t> indices(static_cast<std::size_t>(part.triangles) * 3u);
+				if (!part.triList || indices.empty() || !SafeCopy(indices.data(), part.triList, indices.size() * sizeof(std::uint16_t)))
+					continue;
+				for (const auto index : indices) {
+					if (index >= vertexCount || posed[index])
+						continue;
+					const std::uint8_t* v = vertexBytes.data() + static_cast<std::size_t>(stride) * index;
+					RE::NiPoint3        local;
+					std::memcpy(&local, v, sizeof(local));
+					std::uint16_t weightHalves[4];
+					std::uint8_t  boneIndex[4];
+					std::memcpy(weightHalves, v + skinOffset, sizeof(weightHalves));
+					std::memcpy(boneIndex, v + skinOffset + 8, sizeof(boneIndex));
+					RE::NiPoint3 world{ 0, 0, 0 };
+					float        total = 0;
+					for (int k = 0; k < 4; ++k) {
+						const float w = HalfToFloat(weightHalves[k]);
+						if (w <= 0.0f || boneIndex[k] >= part.numBones)
+							continue;
+						const std::uint16_t global = partBones[boneIndex[k]];
+						if (global >= boneCount || !boneKnown[global])
+							continue;
+						const RE::NiPoint3 at = boneToWorld[global] * local;
+						world.x += at.x * w;
+						world.y += at.y * w;
+						world.z += at.z * w;
+						total += w;
+					}
+					if (total <= 0.0f)
+						continue;
+					positions[index] = { world.x / total, world.y / total, world.z / total };
+					posed[index] = true;
+				}
+				// Only triangles whose three corners could all be posed are tested.
+				std::vector<std::uint16_t> usable;
+				usable.reserve(indices.size());
+				for (std::size_t t = 0; t + 2 < indices.size(); t += 3) {
+					const auto i0 = indices[t], i1 = indices[t + 1], i2 = indices[t + 2];
+					if (i0 < vertexCount && i1 < vertexCount && i2 < vertexCount && posed[i0] && posed[i1] && posed[i2])
+						usable.insert(usable.end(), { i0, i1, i2 });
+				}
+				result.tested = true;
+				NearestTriangle(a_ray, positions, usable.data(), static_cast<std::uint32_t>(usable.size() / 3), result);
+			}
+			if (!result.tested)
+				result.reason = "skinned, no partitions readable";
+			if (result.hit)
+				result.point = a_ray.origin + a_ray.dir * result.t;
+			return result;
+		}
+
 		MeshTest TestTriangles(RE::BSGeometry* a_geometry, const Ray& a_ray)
 		{
 			MeshTest result;
@@ -173,14 +324,16 @@ namespace ti
 				result.reason = "dynamic tri shape";
 				return result;
 			}
+			if (runtime.skinInstance)
+				return TestSkinnedTriangles(a_geometry, a_ray);
 			auto* data = runtime.rendererData;
 			if (!data || !data->rawVertexData || !data->rawIndexData) {
 				result.reason = "no CPU copy of the mesh";
 				return result;
 			}
 			auto desc = data->vertexDesc;
-			if (runtime.skinInstance || desc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED)) {
-				result.reason = "skinned (bind pose is not the world pose)";
+			if (desc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED)) {
+				result.reason = "skinned with no skin instance";
 				return result;
 			}
 			if (!desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX)) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2
+
+Skyrim only; Fallout 4 is unchanged.
+
+- Fixed: the card now shows when Theo's Render Pipeline frame generation is used with ENB. Before, it was drawn but never appeared on screen.
+- Fixed: clicks on trees that sway in the wind, and on characters' bodies and clothes, no longer pass through to whatever is behind them.
+
 ## 1.1.1
 
 - Skyrim, fixed: the card now shows with Community Shaders' HDR (and frame generation); it was drawn but covered up.

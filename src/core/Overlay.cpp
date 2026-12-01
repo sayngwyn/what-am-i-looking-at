@@ -67,6 +67,7 @@ namespace ti::overlay
 		bool                  g_initFailed = false;
 		ID3D11Device*         g_device = nullptr;
 		ID3D11DeviceContext*  g_context = nullptr;
+		const ID3D11Device*   g_swapDevice = nullptr;  ///< the swap chain's device when it differs from the game's; a pointer to compare, not held
 		ID3D11BlendState*     g_noBlend = nullptr;
 		card::Fonts           g_fonts;
 		std::vector<std::vector<char>> g_fontData;  ///< the font files, kept alive for the atlas
@@ -181,18 +182,33 @@ namespace ti::overlay
 				return true;
 			if (g_initFailed)
 				return false;
-			ID3D11Device* device = nullptr;
-			if (FAILED(a_swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))) || !device) {
-				spdlog::error("card: the swap chain has no D3D11 device; no card will be drawn");
-				g_initFailed = true;
-				return false;
-			}
+			ID3D11Device*        device = nullptr;
 			ID3D11DeviceContext* context = nullptr;
-			device->GetImmediateContext(&context);
-			if (!context) {
-				device->Release();
-				g_initFailed = true;
-				return false;
+			ID3D11Device*        swapDevice = nullptr;
+			if (FAILED(a_swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&swapDevice))))
+				swapDevice = nullptr;
+			if (platform::GameDevice(&device, &context)) {
+				// The game's own pair: add-ref'd here, released never (the overlay lives as long as the game).
+				device->AddRef();
+				context->AddRef();
+				spdlog::info("card: drawing with the game's own device and context{}",
+					swapDevice && swapDevice != device ? " (the swap chain's device is a different object, as under ENB)" : "");
+				g_swapDevice = swapDevice;  // compared only, never used: under ENB the game's own targets belong to this inner device
+				if (swapDevice)
+					swapDevice->Release();
+			} else {
+				device = swapDevice;
+				if (!device) {
+					spdlog::error("card: the swap chain has no D3D11 device; no card will be drawn");
+					g_initFailed = true;
+					return false;
+				}
+				device->GetImmediateContext(&context);
+				if (!context) {
+					device->Release();
+					g_initFailed = true;
+					return false;
+				}
 			}
 			g_device = device;
 			g_context = context;
@@ -339,7 +355,9 @@ namespace ti::overlay
 			if (auto* uiRtv = platform::UiRenderTarget()) {
 				ID3D11Device* owner = nullptr;
 				uiRtv->GetDevice(&owner);
-				const bool sameDevice = owner == g_device;
+				// The game's own targets belong either to the device it draws with or, under a wrapper such as ENB, to the device inside it;
+				// the game binds them through its own context either way, and so does the card.
+				const bool sameDevice = owner && (owner == g_device || owner == g_swapDevice);
 				if (owner)
 					owner->Release();
 				ID3D11Resource* resource = nullptr;
